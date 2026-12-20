@@ -4,6 +4,7 @@
 
 use forge_interp::{Val, check_refines, run_outcome};
 use forge_ir::parse::parse_module;
+use forge_ir::{FuncId, InlineHint, OptSize};
 use forge_ir::print::function_to_string;
 use forge_ir::verify::verify_module;
 
@@ -12558,6 +12559,236 @@ fn fastpath_within(src: &str, budget: crate::fastpath::Budget) -> (Module, bool)
 }
 
 const FASTPATH_WORK: &str = "func @work(i64) -> i64 hidden {\nblock0(v0: i64):\n  v1 = iconst.i64 1000003\n  v2 = imul v0, v1\n  v3 = iconst.i64 17\n  v4 = bxor v2, v3\n  return v4\n}\n";
+
+/// Build the real split before the late round: the original getter has
+/// work in the slow arm, but its freshly outlined wrapper is small.
+fn split_inline_case(get_attr: &str, caller_attr: &str, callers: usize) -> (String, Module, Vec<(FuncId, FuncId)>) {
+    let mut src = format!(
+        "{FASTPATH_WORK}func @get(i64, i64, i64) -> i64 {get_attr} {{
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 3
+  v4 = iadd v0, v3
+  brif v0, block1, block2
+block1:
+  v5 = iadd v4, v1
+  return v5
+block2: cold
+  v6 = call @work(v2)
+  v7 = iadd v6, v4
+  v8 = call @work(v7)
+  v9 = iadd v8, v2
+  return v9
+}}
+"
+    );
+    for k in 0..callers {
+        src.push_str(&format!(
+            "func @caller{k}(i64, i64, i64) -> i64 {caller_attr} {{
+block0(a: i64, b: i64, c: i64):
+  r = call @get(a, b, c)
+  out = iadd r, b
+  return out
+}}
+"
+        ));
+    }
+    let mut m = parse(&src);
+    m.decls.x86_64 = true;
+    m.decls.whole_program = true;
+    let mut split = Vec::new();
+    assert!(crate::fastpath::run_with_report(&mut m, OptLevel::O3, crate::fastpath::Budget { cost: 8, shared: 8 }, false, false, &mut split));
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    (src, m, split)
+}
+
+#[test]
+fn inline_new_fastpath_keeps_slow_helper_and_preserves_both_routes() {
+    use forge_interp::Val;
+    let (src, mut m, split) = split_inline_case("local", "export", 2);
+    let get = m.decls.func_by_name("get").unwrap();
+    let slow = m.decls.func_by_name("get.slow").unwrap();
+    assert!(split.contains(&(get, slow)));
+    assert_has(&text(&m, "caller0"), "call @get(");
+    crate::inline::inline_split_fastpaths(&mut m, &split, OptLevel::O3);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    for name in ["caller0", "caller1"] {
+        let f = text(&m, name);
+        assert_not(&f, "call @get(");
+        assert_has(&f, "call @get.slow(");
+        assert_not(&f, "call @work(");
+    }
+    assert!(m.body(get).is_none(), "all local wrapper calls disappeared");
+    assert_eq!(m.decls.func(slow).inline, InlineHint::Never);
+    check_runs(&src, &m, &[
+        ("caller0", vec![Val::i64(5), Val::i64(7), Val::i64(9)]),
+        ("caller0", vec![Val::i64(0), Val::i64(7), Val::i64(9)]),
+        ("caller1", vec![Val::i64(-13), Val::i64(11), Val::i64(-17)]),
+        ("caller1", vec![Val::i64(0), Val::i64(11), Val::i64(-17)]),
+    ]);
+}
+
+#[test]
+fn inline_new_fastpath_respects_linkage_noinline_features_and_budget() {
+    for (get_attr, caller_attr) in [
+        ("local noinline", "export"),
+        ("export", "export"),
+        ("weak", "export"),
+        ("local target_features \"avx2\"", "export"),
+        ("local", "export cold"),
+    ] {
+        let (_, mut m, split) = split_inline_case(get_attr, caller_attr, 1);
+        crate::inline::inline_split_fastpaths(&mut m, &split, OptLevel::O3);
+        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        assert_has(&text(&m, "caller0"), "call @get(");
+    }
+    let (_, mut size, split) = split_inline_case("local", "export", 1);
+    let id = size.decls.func_by_name("caller0").unwrap();
+    size.bodies[id.index()].as_mut().unwrap().opt_size = OptSize::MinSize;
+    crate::inline::inline_split_fastpaths(&mut size, &split, OptLevel::O3);
+    assert_has(&text(&size, "caller0"), "call @get(");
+
+    let (_, mut crowded, split) = split_inline_case("local", "export", 100);
+    crate::inline::inline_split_fastpaths(&mut crowded, &split, OptLevel::O3);
+    verify_module(&crowded).unwrap_or_else(|e| panic!("{e}\n{crowded}"));
+    assert_has(&text(&crowded, "caller0"), "call @get(");
+    assert_has(&text(&crowded, "caller99"), "call @get(");
+}
+
+#[test]
+fn inline_new_fastpath_keeps_the_enclosing_unwind_edge() {
+    let src = r#"
+unwind
+decl @thrower(i64) -> i64 import
+decl @note(i64) import nounwind
+decl @_Unwind_Resume(ptr) import noreturn
+func @get(i64, i64) -> i64 local {
+block0(a: i64, b: i64):
+  brif a, block1, block2
+block1:
+  r = iadd a, b
+  return r
+block2: cold
+  r2 = call @thrower(b)
+  return r2
+}
+func @caller(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  r = call @get(a, b)
+  invoke block1, unwind block2
+block1:
+  s = iadd r, b
+  return s
+block2: cold
+  p = landingpad
+  call @note(b)
+  call @_Unwind_Resume(p)
+  trap 1
+}
+"#;
+    let mut m = parse(src);
+    m.decls.x86_64 = true;
+    m.decls.whole_program = true;
+    let mut split = Vec::new();
+    assert!(crate::fastpath::run_with_report(&mut m, OptLevel::O3, crate::fastpath::Budget { cost: 8, shared: 8 }, false, false, &mut split));
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    crate::inline::inline_split_fastpaths(&mut m, &split, OptLevel::O3);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    let f = text(&m, "caller");
+    assert_not(&f, "call @get(");
+    assert_has(&f, "call @get.slow(");
+    assert_has(&f, "invoke ");
+    assert_has(&f, "unwind ");
+    assert_has(&f, "landingpad");
+}
+
+fn hinted_forwarding_split(hinted: bool, large: bool) -> (String, Module, Vec<(FuncId, FuncId)>) {
+    let hint = if hinted { "inlinehint" } else { "" };
+    let mut src = format!(r#"
+func @worker(i64, i64) -> i64 local noinline {{
+block0(a: i64, b: i64):
+  r = imul a, b
+  one = iconst.i64 1
+  nonzero = bor r, one
+  return nonzero
+}}
+func @get(i64, i64) -> i64 local {hint} {{
+block0(a: i64, b: i64):
+  brif a, block1, block2
+block1:
+  v0 = iadd a, b
+"#);
+    let mut last = "v0".to_string();
+    if large {
+        for i in 1..54 {
+            src.push_str(&format!("  k{i} = iconst.i64 {i}\n  v{i} = iadd {last}, k{i}\n"));
+            last = format!("v{i}");
+        }
+    }
+    // The slow arm returns and is deliberately *not* annotated cold. This
+    // models a source hinted getter with a noinline cache-miss worker.
+    src.push_str(&format!("  return {last}\nblock2:\n  r = call @worker(a, b)\n  nn = nonnull.i64 r\n  return nn\n}}\n"));
+    src.push_str(r#"
+func @caller(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  r = call @get(a, b)
+  s = iadd r, b
+  return s
+}
+func @loop_caller(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  z = iconst.i64 0
+  three = iconst.i64 3
+  jump block1(three, z)
+block1(i: i64, acc: i64):
+  r = call @get(a, b)
+  sum = iadd acc, r
+  one = iconst.i64 1
+  next = isub i, one
+  brif next, block1(next, sum), block2(sum)
+block2(out: i64):
+  return out
+}
+"#);
+    let mut m = parse(&src);
+    m.decls.x86_64 = true;
+    m.decls.whole_program = true;
+    let mut split = Vec::new();
+    assert!(crate::fastpath::run_with_report(&mut m, OptLevel::O3, crate::fastpath::Budget { cost: 8, shared: 8 }, false, false, &mut split));
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    (src, m, split)
+}
+
+#[test]
+fn inline_new_fastpath_hinted_forwarding_worker_needs_no_cold_annotation() {
+    let (src, mut m, split) = hinted_forwarding_split(true, false);
+    crate::inline::inline_split_fastpaths(&mut m, &split, OptLevel::O3);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    assert_not(&text(&m, "caller"), "call @get(");
+    assert_has(&text(&m, "caller"), "call @get.slow(");
+    check_runs(&src, &m, &[
+        ("caller", vec![Val::i64(12), Val::i64(3)]),
+        ("caller", vec![Val::i64(0), Val::i64(3)]),
+    ]);
+
+    let (_, mut ordinary, split) = hinted_forwarding_split(false, false);
+    crate::inline::inline_split_fastpaths(&mut ordinary, &split, OptLevel::O3);
+    assert_has(&text(&ordinary, "caller"), "call @get(");
+}
+
+#[test]
+fn inline_new_fastpath_larger_hinted_forwarder_only_in_loops() {
+    let (src, mut m, split) = hinted_forwarding_split(true, true);
+    crate::inline::inline_split_fastpaths(&mut m, &split, OptLevel::O3);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    assert_has(&text(&m, "caller"), "call @get(");
+    assert_not(&text(&m, "loop_caller"), "call @get(");
+    assert_has(&text(&m, "loop_caller"), "call @get.slow(");
+    check_runs(&src, &m, &[
+        ("caller", vec![Val::i64(12), Val::i64(3)]),
+        ("loop_caller", vec![Val::i64(12), Val::i64(3)]),
+        ("loop_caller", vec![Val::i64(0), Val::i64(3)]),
+    ]);
+}
 
 /// The way out that calls nothing stays in the function and loses its
 /// frame: the rest is a copy the function ends in, called with what is
