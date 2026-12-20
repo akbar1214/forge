@@ -103,6 +103,10 @@ enum FixKind {
 /// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
+    pub(crate) collect_call_preserves: bool,
+    pub(crate) ipra_noreturn: Option<std::sync::Arc<[bool]>>,
+    pub(crate) preserved_gprs: u16,
+
     pub(crate) relocatable_jump_tables: bool,
     short_tables: bool,
     seh_record: Vec<u8>,
@@ -488,6 +492,7 @@ fn align_up(v: u32, a: u32) -> u32 {
 
 /// Runs register allocation on the lowered function and emits machine code.
 pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, decls: &forge_ir::ModuleDecls, darwin: bool) -> R<CompiledFunction> {
+    ec.preserved_gprs = 0;
     let fast = lc.fast;
     if dump_enabled() {
         eprintln!("== machine code of {} (before register allocation)", f.name);
@@ -611,6 +616,11 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     } else {
         compute_dead_insts(lc, ec);
         entry_tests(lc, ec);
+    }
+    if ec.collect_call_preserves && shrink.is_none() && !frame.win64 && !frame.win64_abi
+        && frame.realign == 0 && ec.eh.is_none()
+    {
+        ec.preserved_gprs = preserved_gprs(lc, ec, decls);
     }
     let slot_off = std::mem::take(&mut ec.slot_off);
     let mut short_br = std::mem::take(&mut ec.short_br);
@@ -779,6 +789,113 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         jump_tables,
         constants,
     })
+}
+
+/// Volatile GPRs that the allocated body provably does not touch. This
+/// intentionally recognizes only audited scalar machine instructions, rather
+/// than assuming that every pseudo's operand list gives all emitter side
+/// effects. All SIMD, R11 scratch, and the stack/frame registers stay outside
+/// the contract. No returning calls, asm, EH or rematerialization. A direct
+/// noreturn call/tailcall is allowed: its ABI clobbers cannot reach a return.
+fn preserved_gprs(lc: &LowerCtx, ec: &EmitCtx, decls: &forge_ir::ModuleDecls) -> u16 {
+    let mut preserved = (caller_saved().0[0] as u16) & !(1 << R11.0);
+    if lc.canary_slot.is_some() || !lc.asm.is_empty() || lc.asm_stack || lc.funclet {
+        return 0;
+    }
+    let never_returns = |id: forge_ir::FuncId| {
+        decls.func(id).noreturn
+            || ec.ipra_noreturn.as_ref().is_some_and(|nr| nr.get(id.index()).copied().unwrap_or(false))
+    };
+    // A block that ends in a trap or a direct never-returning tail jump
+    // cannot contribute clobbers along a normal return. There is no EH
+    // resume in an eligible body; all inline assembly was excluded above.
+    if lc.mblocks.iter().any(|mb| (mb.start..mb.end).any(|i| matches!(lc.insts[i as usize], MInst::Invoke { .. }))) {
+        return 0;
+    }
+    for mb in &lc.mblocks {
+        if mb.start != mb.end && match lc.insts[mb.end as usize - 1] {
+            MInst::Trap { .. } => true,
+            MInst::TailCall { target: RelocTarget::Func(id), .. } => never_returns(id),
+            _ => false,
+        } {
+            continue;
+        }
+        for i in mb.start..mb.end {
+            let mut mi = lc.insts[i as usize];
+            match mi {
+                MInst::Mov { .. }
+                | MInst::MovImm { .. }
+                | MInst::Alu { .. }
+                | MInst::AluImm { .. }
+                | MInst::AluMem { .. }
+                | MInst::AluMemImm { .. }
+                | MInst::AluMemReg { .. }
+                | MInst::ImulMemImm { .. }
+                | MInst::Cmp { .. }
+                | MInst::CmpImm { .. }
+                | MInst::CmpMemImm { .. }
+                | MInst::CmpMem { .. }
+                | MInst::Test { .. }
+                | MInst::TestMem { .. }
+                | MInst::TestImm { .. }
+                | MInst::TestMemImm { .. }
+                | MInst::BtImm { .. }
+                | MInst::Bt { .. }
+                | MInst::Un { .. }
+                | MInst::Shift { .. }
+                | MInst::ShiftImm { .. }
+                | MInst::DoubleShift { .. }
+                | MInst::Lea { .. }
+                | MInst::Ext { .. }
+                | MInst::Load { .. }
+                | MInst::LoadSymbol { .. }
+                | MInst::LoadFs { .. }
+                | MInst::TlsLoad { .. }
+                | MInst::TlsStore { .. }
+                | MInst::Store { .. }
+                | MInst::StoreImm { .. }
+                | MInst::Setcc { .. }
+                | MInst::Cmov { .. }
+                | MInst::Cqo { .. }
+                | MInst::Div { .. }
+                | MInst::Mul1 { .. }
+                | MInst::Bit { .. }
+                | MInst::Bmi { .. }
+                | MInst::Crc32 { .. }
+                | MInst::SymbolAddr { .. }
+                | MInst::StackAddr { .. }
+                | MInst::Ret { .. }
+                | MInst::Jump { .. }
+                | MInst::CondBr { .. }
+                | MInst::CmpBr3 { .. }
+                | MInst::Trap { .. } => {}
+                MInst::Call { target: RelocTarget::Func(id), .. }
+                | MInst::TailCall { target: RelocTarget::Func(id), .. }
+                    if never_returns(id) => {}
+                _ => return 0,
+            }
+            // Count even read-only operands, including fixed ABI registers
+            // and dying inputs that a compound emitter might overwrite.
+            mi.visit_operands(&lc.call_infos, &mut |r, _| {
+                if r.is_virtual() {
+                    preserved = 0;
+                } else if r.to_preg().0 < 16 {
+                    preserved &= !(1 << r.to_preg().0);
+                }
+            });
+        }
+    }
+    for edit in &ec.ra_out.edits {
+        if matches!(edit.from, Loc::Remat(_) | Loc::RematBase(..)) {
+            return 0;
+        }
+        for loc in [edit.from, edit.to] {
+            if let Loc::Reg(r) = loc && r.0 < 16 {
+                preserved &= !(1 << r.0);
+            }
+        }
+    }
+    preserved
 }
 
 /// The constants the emitted code refers to, as the object writer takes them.
