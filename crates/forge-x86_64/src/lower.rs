@@ -92,6 +92,9 @@ impl LowerCtx {
 /// Reusable lowering state and output.
 #[derive(Default)]
 pub struct LowerCtx {
+    /// Actual preserved volatile GPRs of precompiled module-local callees.
+    pub(crate) call_preserves: Option<std::sync::Arc<[u16]>>,
+
     pub win64: bool,
     pub msvc: bool,
     /// Function target features enable AVX (`+avx` or higher).
