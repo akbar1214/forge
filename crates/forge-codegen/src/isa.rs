@@ -524,6 +524,19 @@ impl forge_ir::body_cache::SymbolRefs for CompiledFunction {
     }
 }
 
+/// Cached code and its matching conservative post-allocation GPR summary.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct CompiledLeaf {
+    pub function: CompiledFunction,
+    pub preserved_gprs: u16,
+}
+
+impl forge_ir::body_cache::SymbolRefs for CompiledLeaf {
+    fn map_symbols(&mut self, map: &mut dyn FnMut(Symbol) -> Option<Symbol>) -> bool {
+        forge_ir::body_cache::SymbolRefs::map_symbols(&mut self.function, map)
+    }
+}
+
 /// A call instruction with an unwind edge: byte offsets in the function's code.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CallSite {
@@ -675,6 +688,15 @@ pub struct CodegenContext {
     /// host hot loops. `None` lets the target infer the same predicate.
     /// Targets apply it only where cold text is link-isolated from hot text.
     pub function_cold: Option<bool>,
+    /// Known preserved volatile GPRs of earlier-compiled local callees.
+    pub call_preserves: Option<std::sync::Arc<[u16]>>,
+    /// Request a conservative post-allocation preservation summary.
+    pub collect_call_preserves: bool,
+    /// Local functions proven to have no normal return, used only by the
+    /// preservation-summary collection (not by general lowering).
+    pub ipra_noreturn: Option<std::sync::Arc<[bool]>>,
+    /// Result of that summary, zero for an unsupported callee.
+    pub preserved_gprs: u16,
 }
 
 impl CodegenContext {
@@ -722,6 +744,11 @@ pub trait TargetIsa: Send + Sync {
     }
     fn pointer_bytes(&self) -> u32 {
         8
+    }
+    /// Whether this target supports compiling a small local callee before
+    /// its callers to obtain a register preservation summary.
+    fn call_preserve_candidate(&self, _decls: &ModuleDecls, _func: &Function, _noreturn: &[bool]) -> bool {
+        false
     }
     /// Compiles one function. `decls` describes every symbol the function
     /// may reference; it is shared read-only between threads.
