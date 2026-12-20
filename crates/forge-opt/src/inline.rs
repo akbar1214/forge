@@ -2785,6 +2785,280 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
     }
 }
 
+/// A late split exposes a small hot body which did not exist when the
+/// ordinary inliner made its decisions. Revisit just those bodies, not all
+/// small callees again; stay within a bounded amount of extra code and keep
+/// the outlined slow helper out of line.
+pub(crate) fn inline_split_fastpaths(m: &mut Module, split: &[(FuncId, FuncId)], level: OptLevel) {
+    if split.is_empty() || level != OptLevel::O3 {
+        return;
+    }
+    const MAX_COST: usize = 48;
+    const MAX_HINT_COST: usize = 72;
+    const MAX_SITES: usize = 96;
+    const MAX_HINT_SITES: usize = 256;
+    const CALLEE_GROWTH: usize = 2048;
+    // Larger source-hinted cache-hit wrappers only run through this gate
+    // at loop sites. They still share the global growth budget.
+    const HINT_LOOP_GROWTH: usize = 6144;
+    const MODULE_GROWTH: usize = 16384;
+    let diagnostic = std::env::var_os("FORGE_SPLIT_INLINE_STATS").is_some();
+    let detailed = std::env::var("FORGE_SPLIT_INLINE_STATS").is_ok_and(|v| v == "2");
+    let ir_filter = std::env::var("FORGE_SPLIT_INLINE_IR").ok();
+    let decls = &m.decls;
+    let split_members: FxHashSet<FuncId> = split.iter().flat_map(|&(f, slow)| [f, slow]).collect();
+    let caller_ok = |id: FuncId, f: &Function| {
+        !split_members.contains(&id)
+            && !decls.func(id).cold
+            && !decls.func(id).noreturn
+            && f.opt_size == OptSize::None
+            && crate::capped(level, f) == OptLevel::O3
+            && f.pgo_entry_count.is_none()
+            && f.pgo_block_counts.is_empty()
+    };
+    // Count only sites that this round can reach, but before any body is
+    // changed. No recursive copies of a just-inlined fast side.
+    let mut sites = vec![0usize; decls.funcs.len()];
+    let mut loop_sites = vec![0usize; decls.funcs.len()];
+    let mut module_insts = 0usize;
+    for (id, f) in m.defined_funcs() {
+        module_insts = module_insts.saturating_add(f.num_live_insts());
+        if !caller_ok(id, f) {
+            continue;
+        }
+        let mut looped: Option<Vec<bool>> = None;
+        for (b, i) in f.layout_insts() {
+            if let InstData::Call { callee, .. } = *f.inst(i)
+                && split_members.contains(&callee)
+                && !is_cold_block(f, b, decls)
+            {
+                sites[callee.index()] += 1;
+                let in_loop = looped.get_or_insert_with(|| {
+                    if crate::util::may_have_loops(f) {
+                        let ana = crate::util::analyses_loops(f);
+                        (0..f.blocks.len()).map(|b| ana.li().loop_depth(Block::new(b)) > 0).collect()
+                    } else {
+                        Vec::new()
+                    }
+                });
+                if in_loop.get(b.index()).copied().unwrap_or(false) {
+                    loop_sites[callee.index()] += 1;
+                }
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    for &(id, slow) in split {
+        let d = decls.func(id);
+        let Some(f) = m.body(id) else { continue };
+        let cost = inline_cost(f);
+        let count = sites[id.index()];
+        let loop_count = loop_sites[id.index()];
+        let sd = decls.func(slow);
+        let Some(slow_body) = m.body(slow) else { continue };
+        if ir_filter.as_ref().is_some_and(|filter| filter.split(',').any(|part| !part.is_empty() && d.name.contains(part))) {
+            eprintln!("split-inline IR {} hint={:?} linkage={:?} slots={} blocks={} insts={} invoke={} loop={} cap={:?} stack={:?}", d.name, d.inline, d.linkage,
+                f.slots.len(), f.layout.len(), f.num_live_insts(), f.has_invoke(), crate::util::may_have_loops(f), f.opt_cap, f.stack_protector);
+            eprintln!("{}", forge_ir::print::function_to_string(f, Some(decls)));
+            eprintln!("split-inline slow {} hint={:?} linkage={:?} slots={} blocks={} insts={} invoke={}", sd.name, sd.inline, sd.linkage,
+                slow_body.slots.len(), slow_body.layout.len(), slow_body.num_live_insts(), slow_body.has_invoke());
+            eprintln!("{}", forge_ir::print::function_to_string(slow_body, Some(decls)));
+            for worker in direct_callees(slow_body) {
+                let wd = decls.func(worker);
+                eprintln!("split-inline worker {} hint={:?} linkage={:?} sig={:?}", wd.name, wd.inline, wd.linkage, wd.sig);
+            }
+        }
+        // An explicit source inline hint may deliberately separate a tiny
+        // conditional fast path from an existing noinline worker, without a
+        // cold annotation. Require the generated slow helper to be nothing
+        // but a direct forwarding call and return (plus trivial jumps).
+        let forwarding = || {
+            if d.inline != InlineHint::Hint || !slow_body.slots.is_empty()
+                || slow_body.has_invoke() || slow_body.layout.len() > 3
+                || slow_body.num_live_insts() > 6
+            {
+                return false;
+            }
+            // Nonnull is a zero-instruction assertion about the returned
+            // value, not another operation or a change to the call ABI.
+            // The helper remains intact; strip annotations only for
+            // deciding whether it forwards its worker's actual results.
+            let unannotated = |v: Value| {
+                let mut v = slow_body.resolve(v);
+                while let Some(InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = slow_body.value_inst_data(v) {
+                    v = slow_body.resolve(*arg);
+                }
+                v
+            };
+            let mut calls = 0;
+            let mut returns = 0;
+            for &b in &slow_body.layout {
+                let insts = slow_body.block_insts(b);
+                for (k, &i) in insts.iter().enumerate() {
+                    match *slow_body.inst(i) {
+                        InstData::Call { callee, .. } if callee != slow && decls.func(callee).inline == InlineHint::Never => {
+                            let Some(&last) = insts.last() else { return false };
+                            let InstData::Return { args } = *slow_body.inst(last) else { return false };
+                            if k + 1 >= insts.len() || insts[k + 1..insts.len() - 1].iter().any(|&j| {
+                                !matches!(slow_body.inst(j), InstData::Unary { op: UnaryOp::NonNull, .. })
+                            }) {
+                                return false;
+                            }
+                            if !slow_body.inst_results(i).map(unannotated)
+                                .eq(slow_body.list(args).iter().map(|&r| unannotated(r)))
+                            {
+                                return false;
+                            }
+                            calls += 1;
+                        }
+                        InstData::Jump { .. } => {}
+                        InstData::Unary { op: UnaryOp::NonNull, .. } if calls == 1 => {}
+                        InstData::Return { .. } => returns += 1,
+                        _ => return false,
+                    }
+                }
+            }
+            calls == 1 && returns == 1
+        };
+        let hinted_forward = forwarding();
+        let bound = if hinted_forward { MAX_HINT_COST } else { MAX_COST };
+        let eligible = || {
+            if !matches!(d.linkage, Linkage::Local | Linkage::Hidden)
+                || !inline_body_eligible(d, f) || d.cold || d.noreturn
+                || f.opt_size != OptSize::None || crate::capped(level, f) != OptLevel::O3
+                || f.pgo_entry_count.is_some() || !f.pgo_block_counts.is_empty()
+                || f.stack_protector != StackProtector::None
+                || !f.slots.is_empty() || f.has_invoke()
+                || f.sig.call_conv == CallConv::Win64
+                || f.sig.params.iter().any(|p| !matches!(p.purpose, ArgPurpose::Normal | ArgPurpose::ByRef))
+                || f.layout.len() > if hinted_forward { 20 } else { 8 }
+                || f.num_live_insts() > if hinted_forward { 2 * bound } else { bound }
+                || cost > bound
+                || crate::util::may_have_loops(f)
+            {
+                return false;
+            }
+            if sd.linkage != Linkage::Local || sd.inline != InlineHint::Never {
+                return false;
+            }
+            // A slow helper may be a terminal panic even if the outline
+            // declaration did not inherit noreturn. This is only a
+            // profitability hint, never used as a semantic assumption.
+            let terminal = sd.noreturn || slow_body.layout_insts().all(|(_, i)| !matches!(slow_body.inst(i), InstData::Return { .. }));
+            let mut slow_exits = 0;
+            let mut fast_ret = false;
+            for &b in &f.layout {
+                let insts = f.block_insts(b);
+                for (k, &i) in insts.iter().enumerate() {
+                    match *f.inst(i) {
+                        InstData::Call { callee, .. } => {
+                            // One outlined tail exit, no calls on the
+                            // normal fast path. The helper's result must
+                            // be returned without further work.
+                            if callee != slow || k + 2 != insts.len()
+                                || (!f.blocks[b.index()].cold && !sd.cold && !terminal && !hinted_forward)
+                            {
+                                return false;
+                            }
+                            let InstData::Return { args } = *f.inst(insts[k + 1]) else { return false };
+                            if !f.inst_results(i).map(|r| f.resolve(r)).eq(f.list(args).iter().map(|&r| f.resolve(r))) {
+                                return false;
+                            }
+                            slow_exits += 1;
+                        }
+                        InstData::Return { .. } => {
+                            if k == 0 || !matches!(f.inst(insts[k - 1]), InstData::Call { .. }) {
+                                fast_ret = true;
+                            }
+                        }
+                        _ if crate::fastpath::needs_frame(f, i) => return false,
+                        _ => {}
+                    }
+                }
+            }
+            slow_exits == 1 && fast_ret
+        };
+        let shape_ok = eligible();
+        let growth = cost.saturating_mul(count);
+        let loop_growth = cost.saturating_mul(loop_count);
+        let max_sites = if hinted_forward { MAX_HINT_SITES } else { MAX_SITES };
+        let budget_ok = count != 0 && count <= max_sites && growth <= CALLEE_GROWTH && cost <= MAX_COST;
+        let loop_limit = if cost > MAX_COST { HINT_LOOP_GROWTH } else { CALLEE_GROWTH };
+        let loop_budget_ok = hinted_forward && loop_count != 0 && loop_count <= MAX_HINT_SITES && loop_growth <= loop_limit;
+        if detailed {
+            eprintln!("split-inline candidate {} cost {cost} sites {count} loop_sites {loop_count} hinted_forward={hinted_forward} shape={shape_ok} budget={budget_ok} loop_budget={loop_budget_ok}", d.name);
+        }
+        if shape_ok && budget_ok {
+            candidates.push((hinted_forward, cost, id, growth, false));
+        } else if shape_ok && loop_budget_ok {
+            candidates.push((hinted_forward, cost, id, loop_growth, true));
+        }
+    }
+    // First honor explicit source hints for forwarding fastpaths, then
+    // prefer smaller bodies. Stable order keeps output independent of
+    // worker scheduling. Bound growth to roughly 0.5% of the original IR
+    // instruction count (small modules may spend one small body's worth).
+    candidates.sort_unstable_by_key(|&(hint, cost, id, _, _)| (!hint, cost, id));
+    let mut left = (module_insts / 200).clamp(128, MODULE_GROWTH);
+    let mut bodies = FxHashMap::default();
+    let mut inlined = vec![false; decls.funcs.len()];
+    for (_, cost, id, growth, loop_only) in candidates {
+        if growth > left {
+            continue;
+        }
+        left -= growth;
+        inlined[id.index()] = true;
+        bodies.insert(id, (m.body(id).unwrap().clone(), loop_only));
+        if diagnostic {
+            let count = if loop_only { loop_sites[id.index()] } else { sites[id.index()] };
+            eprintln!("split-inline selected {} cost {cost} sites {count} loop_only={loop_only}", decls.func(id).name);
+        }
+    }
+    if bodies.is_empty() {
+        return;
+    }
+    let work: Vec<_> = m.bodies.iter_mut().enumerate().filter_map(|(i, f)| {
+        let f = f.as_mut()?;
+        let id = FuncId::new(i);
+        (caller_ok(id, f) && direct_callees(f).any(|g| bodies.contains_key(&g))).then_some((id, f))
+    }).collect();
+    let changed = std::sync::atomic::AtomicUsize::new(0);
+    let loop_scopes = bodies.values().any(|(_, loop_only)| *loop_only);
+    let one = |(id, f): (FuncId, &mut Function)| {
+        let orig = inline_cost(f);
+        let limit = orig.saturating_add((orig / 8).clamp(32, 128));
+        if inline_calls_of(f, id, decls, 0, true, loop_scopes, Some(limit), &|g, looped| {
+            bodies.get(&g).and_then(|(body, loop_only)| (!*loop_only || looped).then_some(body))
+        }) {
+            // This is after the main late pipeline: restore both layout
+            // orders and compact the cloned SSA, not just LATE_CLEANUP.
+            run_passes(&["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify", "layout", "compact"],
+                f, &PassCtx { decls, level, attrs: None });
+            changed.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let threads = forge_ir::threads::limit().min(work.len() / 8 + 1);
+    if threads <= 1 {
+        work.into_iter().for_each(one);
+    } else {
+        let slots: Vec<_> = work.into_iter().map(|w| Mutex::new(Some(w))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        forge_ir::threads::run(threads, || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = slots.get(i) else { break };
+                one(slot.lock().unwrap().take().unwrap());
+            }
+        });
+    }
+    if diagnostic {
+        eprintln!("split-inline {} eligible wrappers, {} changed callers", bodies.len(), changed.load(Ordering::Relaxed));
+    }
+    if changed.load(Ordering::Relaxed) != 0 {
+        remove_inlined_bodies(m, &inlined);
+    }
+}
+
 /// With MSVC C++ EH ([`ModuleDecls::msvc_eh`]), a body that catches is not
 /// copied into code that only an unwind edge reaches: inside cleanup code,
 /// its catch would need a catch funclet within a cleanup funclet, which
