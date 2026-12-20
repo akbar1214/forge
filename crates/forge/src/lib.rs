@@ -798,7 +798,14 @@ fn compile_one(
     f: &ir::Function,
     ctx: &mut codegen::CodegenContext,
 ) -> Result<CompiledFunction, CodegenError> {
-    let key = cache.and_then(|c| c.key(id, f, decls));
+    let facts = |g: ir::FuncId| (ctx.call_preserves.as_ref().and_then(|m| m.get(g.index())).copied().unwrap_or(0) as u128, false);
+    let key = cache.and_then(|c| {
+        if ctx.call_preserves.is_some() {
+            c.key_with_state(id, f, decls, 0, Some(&facts))
+        } else {
+            c.key(id, f, decls)
+        }
+    });
     if let (Some(c), Some(key)) = (cache, &key)
         && let Some(compiled) = c.restore(key)
     {
@@ -816,6 +823,136 @@ fn compile_one(
         c.record(key, &compiled);
     }
     Ok(compiled)
+}
+
+/// A separate cache entry kind: the summary is valid only together with the
+/// exact machine code it describes. Changing eligibility cannot accidentally
+/// restore an ordinary cached function as a summarized leaf.
+#[allow(clippy::too_many_arguments)]
+fn compile_early_leaf(
+    isa: &dyn TargetIsa,
+    decls: &ir::ModuleDecls,
+    cache: Option<&ir::body_cache::FunctionCache>,
+    relocatable_jump_tables: bool,
+    id: ir::FuncId,
+    f: &ir::Function,
+    ctx: &mut codegen::CodegenContext,
+) -> Result<codegen::CompiledLeaf, CodegenError> {
+    const LEAF_CACHE_STATE: u64 = 0x4950_5241_0000_0001;
+    let facts = |g: ir::FuncId| (0, ctx.ipra_noreturn.as_ref().and_then(|m| m.get(g.index())).copied().unwrap_or(false));
+    let key = cache.and_then(|c| c.key_with_state(id, f, decls, LEAF_CACHE_STATE, Some(&facts)));
+    if let (Some(c), Some(key)) = (cache, &key)
+        && let Some(leaf) = c.restore(key)
+    {
+        return Ok(leaf);
+    }
+    let mut compile = || -> Result<_, CodegenError> {
+        let function = compile_one(isa, decls, None, None, relocatable_jump_tables, id, f, ctx)?;
+        Ok(codegen::CompiledLeaf { function, preserved_gprs: ctx.preserved_gprs })
+    };
+    let leaf = match &key {
+        Some(key) => key.track(compile),
+        None => compile(),
+    }?;
+    if let (Some(c), Some(key)) = (cache, &key) {
+        c.record(key, &leaf);
+    }
+    Ok(leaf)
+}
+
+/// Compile small local leaves first, before any caller can rely on the
+/// actual register allocation of those leaves. The completed code itself is
+/// kept, never compiled a second time with a potentially different allocator
+/// result. Every worker subsequently sees the same immutable summary table.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn prepare_call_preserves(
+    isa: &dyn TargetIsa,
+    module: &ir::Module,
+    layout: Option<&forge_opt::pgo::PgoLayout>,
+    cache: Option<&ir::body_cache::FunctionCache>,
+    relocatable_jump_tables: bool,
+    fast: bool,
+    threads: usize,
+    exact_threads: bool,
+) -> Result<(Option<std::sync::Arc<[u16]>>, Vec<Option<CompiledFunction>>), CodegenError> {
+    let decls = &module.decls;
+    if fast || layout.is_some() || isa.name() != "x86_64" || isa.triple().format != codegen::BinaryFormat::Elf {
+        return Ok((None, Vec::new()));
+    }
+    let off = std::env::var_os("FORGE_NO_IPRA").is_some_and(|v| !v.is_empty() && v != "0");
+    if off {
+        return Ok((None, Vec::new()));
+    }
+    let mut called = vec![false; decls.funcs.len()];
+    for (_, f) in module.defined_funcs() {
+        for (_, i) in f.layout_insts() {
+            if let ir::InstData::Call { callee, .. } = f.inst(i) {
+                called[callee.index()] = true;
+            }
+        }
+    }
+    // Declared noreturn includes imports by their ABI contract. A local or
+    // hidden body with no IR Return also cannot return normally, even when
+    // an outlined fast/slow helper did not carry the declaration attribute.
+    // This is only a summary fact; it does not affect general IR lowering.
+    let mut noreturn: Vec<_> = decls.funcs.iter().map(|d| d.noreturn).collect();
+    for (id, f) in module.defined_funcs() {
+        if matches!(decls.func(id).linkage, ir::Linkage::Local | ir::Linkage::Hidden)
+            && f.layout_insts().all(|(_, i)| match f.inst(i) {
+                // All IR returning sibling transfers are represented as
+                // Call + Return. A call cannot resume locally on unwind
+                // without Invoke; asm is not ordinary control flow.
+                ir::InstData::Return { .. } | ir::InstData::Invoke { .. } | ir::InstData::CallIndirect { .. } => false,
+                ir::InstData::Call { callee, .. } => !decls.func(*callee).name.starts_with(forge_x86_64::X86_ASM_PREFIX),
+                _ => true,
+            })
+        {
+            noreturn[id.index()] = true;
+        }
+    }
+    let noreturn: std::sync::Arc<[bool]> = noreturn.into();
+    let candidates: Vec<_> = module.defined_funcs()
+        .filter(|(id, f)| called[id.index()] && isa.call_preserve_candidate(decls, f, &noreturn))
+        .collect();
+    let mut masks = vec![0u16; decls.funcs.len()];
+    let mut compiled: Vec<Option<CompiledFunction>> = (0..decls.funcs.len()).map(|_| None).collect();
+    let next = AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::with_capacity(candidates.len()));
+    let worker = || {
+        let mut ctx = codegen::CodegenContext::new();
+        ctx.collect_call_preserves = true;
+        ctx.ipra_noreturn = Some(noreturn.clone());
+        let mut local = Vec::new();
+        loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&(id, f)) = candidates.get(k) else { break };
+            let cf = compile_early_leaf(isa, decls, cache, relocatable_jump_tables, id, f, &mut ctx);
+            local.push((id, cf));
+        }
+        results.lock().unwrap().append(&mut local);
+    };
+    if threads <= 1 || candidates.len() < 16 {
+        worker();
+    } else if exact_threads {
+        ir::threads::run_exactly(threads.min(candidates.len()), worker);
+    } else {
+        ir::threads::run(threads.min(candidates.len()), worker);
+    }
+    for (id, cf) in results.into_inner().unwrap() {
+        let cf = cf?;
+        masks[id.index()] = cf.preserved_gprs;
+        compiled[id.index()] = Some(cf.function);
+    }
+    if std::env::var_os("FORGE_DUMP_IPRA").is_some() {
+        for &(id, _) in &candidates {
+            if masks[id.index()] != 0 {
+                eprintln!("ipra {:#06x} {}", masks[id.index()], decls.func(id).name);
+            }
+        }
+        eprintln!("ipra {} candidates, {} with masks", candidates.len(), masks.iter().filter(|&&m| m != 0).count());
+    }
+    let any = masks.iter().any(|&m| m != 0);
+    Ok((any.then(|| masks.into()), compiled))
 }
 
 /// Compiles every defined function of `module`, emitting them in `layout.order`
@@ -842,7 +979,7 @@ fn compile_functions_with_layout(
     let nthreads = max_threads.min(work.len()).min(1 + total / 2000).max(1);
     let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
     let decls = &module.decls;
-    let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..work.len()).map(|_| None).collect();
+
     let cache = if layout.is_some() {
         None
     } else {
@@ -850,6 +987,11 @@ fn compile_functions_with_layout(
             ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features, fast, relocatable_jump_tables))
         })
     };
+    let (call_preserves, mut early) = prepare_call_preserves(isa, module, layout, cache.as_ref(), relocatable_jump_tables, fast, nthreads, threads != 0)?;
+    let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = work.iter()
+        .map(|&(id, _)| early.get_mut(id.index()).and_then(Option::take).map(Ok))
+        .collect();
+    let mut pending: Vec<usize> = (0..work.len()).filter(|&k| out[k].is_none()).collect();
     let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
         let (id, f) = work[k];
         compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, f, ctx)
@@ -857,18 +999,20 @@ fn compile_functions_with_layout(
     if nthreads <= 1 {
         let mut ctx = codegen::CodegenContext::new();
         ctx.fast = fast;
-        for (k, result) in out.iter_mut().enumerate() {
-            *result = Some(compile(k, &mut ctx));
+        ctx.call_preserves = call_preserves.clone();
+        for k in pending {
+            out[k] = Some(compile(k, &mut ctx));
         }
     } else {
         // Biggest functions first for better load balance.
-        let mut order: Vec<usize> = (0..work.len()).collect();
-        order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
+        pending.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
+        let order = pending;
         let next = AtomicUsize::new(0);
         let results = std::sync::Mutex::new(Vec::with_capacity(work.len()));
         let worker = || {
             let mut ctx = codegen::CodegenContext::new();
             ctx.fast = fast;
+            ctx.call_preserves = call_preserves.clone();
             let mut local = Vec::new();
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -937,24 +1081,32 @@ fn compile_functions_with_layout_consuming(
     let max_threads = if threads == 0 { ir::threads::limit() } else { threads };
     let nthreads = max_threads.min(ids.len()).min(1 + total / 2000).max(1);
     let mut stats = CompileStats { functions: ids.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
+    let (call_preserves, mut early) = prepare_call_preserves(isa, module, layout, cache.as_ref(), relocatable_jump_tables, fast, nthreads, threads != 0)?;
     let mut raw_bodies = std::mem::take(&mut module.bodies);
     let decls = &module.decls;
-    let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..ids.len()).map(|_| None).collect();
+    let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = ids.iter()
+        .map(|&id| {
+            let cf = early.get_mut(id.index()).and_then(Option::take);
+            if cf.is_some() { raw_bodies[id.index()].take(); }
+            cf.map(Ok)
+        }).collect();
+    let mut pending: Vec<usize> = (0..ids.len()).filter(|&k| out[k].is_none()).collect();
     if nthreads <= 1 {
         let mut ctx = codegen::CodegenContext::new();
         ctx.fast = fast;
-        for (k, result) in out.iter_mut().enumerate() {
+        ctx.call_preserves = call_preserves.clone();
+        for k in pending {
             let id = ids[k];
             let f = raw_bodies[id.index()].take().unwrap();
             let compiled = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, &f, &mut ctx);
             drop(f);
-            *result = Some(compiled);
+            out[k] = Some(compiled);
         }
         drop(raw_bodies);
     } else {
         // Biggest functions first for better load balance.
-        let mut order: Vec<usize> = (0..ids.len()).collect();
-        order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
+        pending.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
+        let order = pending;
         let slots: Vec<std::sync::Mutex<Option<ir::Function>>> = ids
             .iter()
             .map(|&id| std::sync::Mutex::new(raw_bodies[id.index()].take()))
@@ -965,6 +1117,7 @@ fn compile_functions_with_layout_consuming(
         let worker = || {
             let mut ctx = codegen::CodegenContext::new();
             ctx.fast = fast;
+            ctx.call_preserves = call_preserves.clone();
             let mut local = Vec::new();
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -2092,6 +2245,195 @@ block0(p: ptr):
             src.push_str(&format!("  return {acc}\n}}\n"));
         }
         ir::parse::parse_module(&src).unwrap()
+    }
+
+    #[test]
+    fn local_leaf_call_preserves_are_collected_and_consumed() {
+        const IR: &str = r#"
+func @leaf(i64) -> i64 local noinline {
+block0(x: i64):
+  k = iconst.i64 17
+  r = imul x, k
+  return r
+}
+func @wrapper(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(x: i64, a: i64, b: i64, c: i64, d: i64, e: i64):
+  r = call @leaf(x)
+  s0 = iadd r, a
+  s1 = iadd s0, b
+  s2 = iadd s1, c
+  s3 = iadd s2, d
+  s4 = iadd s3, e
+  return s4
+}
+func @interposable(i64) -> i64 export noinline {
+block0(x: i64):
+  return x
+}
+func @calls_export(i64) -> i64 export {
+block0(x: i64):
+  r = call @interposable(x)
+  return r
+}
+func @not_leaf(i64) -> i64 local noinline {
+block0(x: i64):
+  r = call @interposable(x)
+  return r
+}
+func @calls_nonleaf(i64) -> i64 export {
+block0(x: i64):
+  r = call @not_leaf(x)
+  return r
+}
+"#;
+        let module = ir::parse::parse_module(IR).unwrap();
+        let isa = lookup_isa("x86_64-unknown-linux-gnu").unwrap();
+        let id = |name: &str| module.decls.func_by_name(name).unwrap();
+        let (masks, compiled) = prepare_call_preserves(&*isa, &module, None, None, false, false, 1, true).unwrap();
+        let masks = masks.expect("leaf summary");
+        let leaf = id("leaf");
+        let wrapper = id("wrapper");
+        assert!(compiled[leaf.index()].is_some());
+        assert_ne!(masks[leaf.index()] & (1 << 8 | 1 << 9), 0);
+        assert_eq!(masks[leaf.index()] & (1 << 0 | 1 << 11), 0); // return and scratch
+        assert_eq!(masks[id("interposable").index()], 0);
+        assert_eq!(masks[id("not_leaf").index()], 0);
+        let f = module.body(wrapper).unwrap();
+        let mut ctx = codegen::CodegenContext::new();
+        let baseline = isa.compile_function(&module.decls, f, &mut ctx).unwrap();
+        ctx.call_preserves = Some(masks);
+        let optimized = isa.compile_function(&module.decls, f, &mut ctx).unwrap();
+        assert!(optimized.code.len() < baseline.code.len(), "baseline: {}, optimized: {}", baseline.code.len(), optimized.code.len());
+        let (borrowed, _) = compile_functions(&*isa, &module, 1).unwrap();
+        let mut consumed = module.clone();
+        let (consuming, _) = compile_functions_consuming(&*isa, &mut consumed, 4).unwrap();
+        assert_eq!(borrowed.iter().map(|(_, f)| &f.code).collect::<Vec<_>>(), consuming.iter().map(|(_, f)| &f.code).collect::<Vec<_>>());
+        assert!(consumed.bodies.is_empty());
+    }
+
+    #[test]
+    fn ipra_cold_noreturn_and_returning_worker_with_unwind() {
+        const IR: &str = r#"
+unwind
+decl @panic(i64) import noreturn
+decl @_Unwind_Resume(ptr) import noreturn
+func @slow(i64) -> i64 local noinline {
+block0(x: i64):
+  call @panic(x)
+  trap 1
+}
+func @guard(i64) -> i64 hidden noinline {
+block0(x: i64):
+  z = iconst.i64 0
+  c = icmp eq x, z
+  brif c, block1, block2
+block1:
+  return z
+block2: cold
+  r = call @slow(x)
+  return r
+}
+func @worker(i64) -> i64 local noinline {
+block0(x: i64):
+  r = load.i64 x
+  return r
+}
+func @returning(i64) -> i64 local noinline {
+block0(x: i64):
+  z = iconst.i64 0
+  c = icmp eq x, z
+  brif c, block1, block2
+block1:
+  return z
+block2: cold
+  r = call @worker(x)
+  return r
+}
+func @outer(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(x: i64, a: i64, b: i64, c: i64, d: i64, e: i64):
+  r = call @guard(x)
+  s = call @returning(r)
+  t = iadd s, a
+  return t
+}
+func @invoke_guard(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(x: i64, a: i64, b: i64, c: i64, d: i64, e: i64):
+  r = call @guard(x)
+  invoke block1, unwind block2
+block1:
+  s0 = iadd r, a
+  s1 = iadd s0, b
+  s2 = iadd s1, c
+  s3 = iadd s2, d
+  s4 = iadd s3, e
+  return s4
+block2: cold
+  p = landingpad
+  call @_Unwind_Resume(p)
+  trap 1
+}
+"#;
+        let module = ir::parse::parse_module(IR).unwrap();
+        ir::verify::verify_module(&module).unwrap();
+        let isa = lookup_isa("x86_64-unknown-linux-gnu").unwrap();
+        let id = |name: &str| module.decls.func_by_name(name).unwrap();
+        let (masks, compiled) = prepare_call_preserves(&*isa, &module, None, None, false, false, 1, true).unwrap();
+        let masks = masks.unwrap();
+        assert!(compiled[id("guard").index()].is_some());
+        assert_ne!(masks[id("guard").index()] & (1 << 8 | 1 << 9), 0);
+        assert_eq!(masks[id("returning").index()], 0);
+        assert!(compiled[id("returning").index()].is_none());
+        let f = module.body(id("invoke_guard")).unwrap();
+        let mut ctx = codegen::CodegenContext::new();
+        let baseline = isa.compile_function(&module.decls, f, &mut ctx).unwrap();
+        ctx.call_preserves = Some(masks);
+        let caller = isa.compile_function(&module.decls, f, &mut ctx).unwrap();
+        assert_eq!(baseline.code, caller.code, "invoke must retain the ordinary clobbers");
+        assert_eq!(baseline.lsda, caller.lsda);
+    }
+
+    #[test]
+    fn ipra_cache_invalidation_when_callee_clobbers_change() {
+        const IR: &str = r#"
+func @leaf(i64) -> i64 local noinline {
+block0(x: i64):
+  k = iconst.i64 17
+  r = imul x, k
+  return r
+}
+func @caller(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(x: i64, a: i64, b: i64, c: i64, d: i64, e: i64):
+  r = call @leaf(x)
+  s0 = iadd r, a
+  s1 = iadd s0, b
+  s2 = iadd s1, c
+  s3 = iadd s2, d
+  s4 = iadd s3, e
+  return s4
+}
+"#;
+        let isa = lookup_isa("x86_64-unknown-linux-gnu").unwrap();
+        let old = ir::parse::parse_module(IR).unwrap();
+        let changed = ir::parse::parse_module(&IR.replace("k = iconst.i64 17\n  r = imul x, k", "k = load.i64 x\n  r = udiv x, k")).unwrap();
+        let id = old.decls.func_by_name("leaf").unwrap();
+        let mask = |m: &ir::Module| prepare_call_preserves(&*isa, m, None, None, false, false, 1, true).unwrap().0.unwrap()[id.index()];
+        assert_ne!(mask(&old), mask(&changed), "test changes physical clobbers, not only source");
+        let dir = std::env::temp_dir().join(format!("forge-ipra-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_opts = ir::body_cache::BodyCacheOptions { allow_non_whole_program: true, min_funcs: 1, min_insts: 1, ..Default::default() };
+        let compile = |m: &ir::Module| compile_functions(&*isa, m, 1).unwrap().0.into_iter().map(|(_, f)| f.code).collect::<Vec<_>>();
+        let cached = |m: &ir::Module| ir::body_cache::with_body_cache_opts(Some(dir.join("body.fcache")), cache_opts, || compile(m));
+        let (original, _) = cached(&old);
+        let (warm, stats) = cached(&old);
+        assert_eq!(original, warm);
+        assert_eq!(stats.codegen.hits, 2, "leaf and caller both hit warm cache");
+        let fresh = compile(&changed);
+        let (edited, stats) = cached(&changed);
+        assert_eq!(edited, fresh);
+        assert_eq!(stats.codegen.misses, 2, "changed callee invalidates unchanged caller");
+        assert_eq!(stats.codegen.hits, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
