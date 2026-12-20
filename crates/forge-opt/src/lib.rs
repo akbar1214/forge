@@ -1638,8 +1638,19 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
             let t0 = timing.then(Instant::now);
             let windows = triple.contains("-windows-");
             let win64 = windows && triple.starts_with("x86_64");
-            fastpath::run(module, level, win64, !windows && !triple.starts_with("wasm"));
+            let split = fastpath::run(module, level, win64, !windows && !triple.starts_with("wasm"));
             record("fastpath", t0);
+            // The ordinary inliner saw the entire unsplit function. Revisit
+            // only these proven small, now-frameless hot sides in speed O3
+            // whole-program x86-64 Linux builds.
+            if level == OptLevel::O3 && module.decls.whole_program && module.decls.x86_64
+                && triple.contains("-linux-") && policy == InlinePolicy::Default
+                && std::env::var_os("FORGE_NO_SPLIT_INLINE").is_none()
+            {
+                let t0 = timing.then(Instant::now);
+                inline::inline_split_fastpaths(module, &split, level);
+                record("inline_split_fastpaths", t0);
+            }
         }
         // Hot/cold splitting adds cold helper prologues, call stubs, alignment
         // padding, and FDEs. When the root policy is not `-Copt-level=z`
