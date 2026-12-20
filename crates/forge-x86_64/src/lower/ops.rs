@@ -3210,10 +3210,21 @@ impl<'a> Lower<'a> {
         // (libgcc / libunwind), which clobbers SysV-volatile registers (`rsi`,
         // `rdi`, `xmm6..15`) even when the invoked callee itself uses Win64.
         let unwinder_is_sysv = !self.c.win64 && self.c.invoke_call == Some(inst);
+        let mut clobbers = call_clobbers(win64 && !unwinder_is_sysv);
+        // On ELF only, a direct non-preemptible SysV callee compiled by this
+        // very module may preserve additional volatile GPRs. Never apply
+        // those facts to the unwind edge or an indirect/PLT/GOT call.
+        if !win64 && !unwinder_is_sysv && !got && self.c.tls.is_some()
+            && let Ok(RelocTarget::Func(id)) = target
+            && matches!(self.decls.func(id).linkage, Linkage::Local | Linkage::Hidden)
+            && let Some(mask) = self.c.call_preserves.as_ref().and_then(|m| m.get(id.index()))
+        {
+            clobbers.0[0] &= !u64::from(*mask);
+        }
         let info = self.add_info(CallInfo {
             uses,
             defs,
-            clobbers: call_clobbers(win64 && !unwinder_is_sysv),
+            clobbers,
             vararg_xmm,
             nounwind,
             keeps_ymm,
