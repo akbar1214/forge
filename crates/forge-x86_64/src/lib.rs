@@ -303,12 +303,30 @@ impl TargetIsa for X64Isa {
         // SIMD features are encoded in the input IR. The triple selects the ABI.
         Some(if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 } else { 0 })
     }
+    fn call_preserve_candidate(&self, decls: &ModuleDecls, func: &Function, noreturn: &[bool]) -> bool {
+        self.elf()
+            && !self.darwin
+            && !abi::uses_win64(&func.sig, false)
+            && func.sig.variadic_from.is_none()
+            && func.num_live_insts() <= 192
+            && decls.func_by_name(&func.name).is_some_and(|id| {
+                let d = decls.func(id);
+                matches!(d.linkage, forge_ir::Linkage::Local | forge_ir::Linkage::Hidden)
+                    && !noreturn[id.index()] && !d.cold
+            })
+            && func.layout_insts().all(|(_, i)| match func.inst(i) {
+                forge_ir::InstData::Call { callee, .. } => noreturn[callee.index()],
+                forge_ir::InstData::CallIndirect { .. } | forge_ir::InstData::Invoke { .. } => false,
+                _ => true,
+            })
+    }
     fn compile_function(
         &self,
         decls: &ModuleDecls,
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError> {
+        ctx.preserved_gprs = 0;
         let features = X86Features::of(decls, func);
         let vregs = VecRegs::of(func, features)?;
         // Cold functions skip optional fetch padding only where their cold
@@ -368,6 +386,9 @@ impl TargetIsa for X64Isa {
             s.lower.tls = if self.elf() { Some(self.tls) } else { None };
             s.lower.frame_pointers = self.frame_pointers;
             s.lower.fast = ctx.fast;
+            s.lower.call_preserves = ctx.call_preserves.clone();
+            s.emit.collect_call_preserves = ctx.collect_call_preserves;
+            s.emit.ipra_noreturn = ctx.ipra_noreturn.clone();
             s.lower.cold_padding = Some(cold_padding);
             s.emit.relocatable_jump_tables = self.elf() && ctx.relocatable_jump_tables;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
@@ -470,7 +491,9 @@ impl TargetIsa for X64Isa {
             let base_env = self.select_env(win64, vregs, upper::enabled(&features));
             let env_owned = allow_rbp.then(|| regs::with_rbp(base_env));
             let env = env_owned.as_ref().unwrap_or(base_env);
-            emit::finish(&mut s.lower, &mut s.emit, env, func, decls, self.darwin)
+            let result = emit::finish(&mut s.lower, &mut s.emit, env, func, decls, self.darwin);
+            ctx.preserved_gprs = s.emit.preserved_gprs;
+            result
         })();
         ctx.put_isa_scratch(s);
         r.map_err(|e| match e {
@@ -563,6 +586,9 @@ impl X64Isa {
             s.lower.allow_rbp = false;
             s.lower.rbp_on_loop_spill = false;
             s.lower.fast = ctx.fast;
+            s.lower.call_preserves = None;
+            s.emit.collect_call_preserves = false;
+            s.emit.ipra_noreturn = None;
             s.lower.cold_padding = Some(cold_padding);
             s.lower.funclet = funclet;
             s.lower.landing_of = landing_of;
